@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 import re
+import time
 from zoneinfo import ZoneInfo
 
 import requests
@@ -11,6 +12,9 @@ from ..core.crypto import encrypt_password
 
 class STDUClient:
     """石家庄铁道大学教务/学工系统请求客户端"""
+
+    _SESSION_CACHE: dict[str, tuple[requests.Session, float]] = {}
+    _SESSION_TTL_SECONDS = 900
 
     LOGIN_URL = (
         "https://cas.stdu.edu.cn/cas/login?service=https%3A%2F%2Fwebproxy.stdu.edu.cn"
@@ -91,6 +95,7 @@ class STDUClient:
             if "认证成功" in post_res.text or "webproxy.stdu.edu.cn" in post_res.url:
                 if self._bootstrap_jw_session():
                     self.is_logged_in = True
+                    self._cache_session()
                     return True
             return False
 
@@ -112,8 +117,30 @@ class STDUClient:
     def ensure_login(self) -> None:
         if self.is_logged_in:
             return
+        if self._restore_cached_session():
+            return
         if not self.login():
             raise RuntimeError("STDU login failed")
+
+    def _cache_session(self) -> None:
+        cache_key = self._session_cache_key()
+        self.__class__._SESSION_CACHE[cache_key] = (self.session, time.time())
+
+    def _restore_cached_session(self) -> bool:
+        cache_key = self._session_cache_key()
+        cached = self.__class__._SESSION_CACHE.get(cache_key)
+        if not cached:
+            return False
+        session, cached_at = cached
+        if time.time() - cached_at > self._SESSION_TTL_SECONDS:
+            self.__class__._SESSION_CACHE.pop(cache_key, None)
+            return False
+        self.session = session
+        self.is_logged_in = True
+        return True
+
+    def _session_cache_key(self) -> str:
+        return f"{self.username}\0{self.password}"
 
     def get_all_grades(self) -> list[dict]:
         self.ensure_login()
