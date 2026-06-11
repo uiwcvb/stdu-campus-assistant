@@ -162,7 +162,7 @@ def format_schedule_text(items: list[dict], timezone: str) -> str:
     }
     lines = ["今明两天课表："]
     for item in items:
-        day_label = labels.get(item.get("class_date", ""), item.get("weekday", ""))
+        day_label = item.get("day_label", "") or labels.get(item.get("class_date", ""), item.get("weekday", ""))
         location = item.get("location", "").strip()
         suffix = f" @{location}" if location else ""
         lines.append(

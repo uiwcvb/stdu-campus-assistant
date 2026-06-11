@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import re
 from zoneinfo import ZoneInfo
 
@@ -24,6 +24,8 @@ class STDUClient:
     SCHEDULE_URL = "https://jw.stdu.edu.cn/kbcx/xskbcx_cxXskbcxIndex.html"
     SCHEDULE_PAGE_URL = "https://jw.stdu.edu.cn/kbcx/xskbcx_cxXskbcxIndex.html?gnmkdm=N2151"
     SCHEDULE_QUERY_URL = "https://jw.stdu.edu.cn/kbcx/xskbcx_cxXsgrkb.html"
+    SCHEDULE_WEEK_PAGE_URL = "https://jw.stdu.edu.cn/kbcx/xskbcxZccx_cxXskbcxIndex.html?gnmkdm=N2151"
+    SCHEDULE_WEEK_QUERY_URL = "https://jw.stdu.edu.cn/kbcx/xskbcxZccx_cxXsgrkb.html"
 
     def __init__(self, username: str, password: str):
         self.username = username
@@ -124,38 +126,26 @@ class STDUClient:
     def get_today_tomorrow_schedule(self, timezone: str = "Asia/Shanghai") -> list[dict]:
         self.ensure_login()
         now = datetime.now(ZoneInfo(timezone))
-        target_dates = {
-            now.date().isoformat(),
-            (now.date() + timedelta(days=1)).isoformat(),
+        today = now.date()
+        tomorrow = today + timedelta(days=1)
+        weekday_map = {
+            today.weekday() + 1: "今天",
+            tomorrow.weekday() + 1: "明天",
         }
 
-        payloads = self._build_schedule_query_payloads()
-        best_regular: list[dict] = []
-        best_special: list[dict] = []
+        term_contexts = self._build_schedule_term_contexts()
+        term_contexts = self._prioritize_term_contexts(term_contexts, today)
 
-        for payload in payloads:
-            response = self.session.post(self.SCHEDULE_QUERY_URL, data=payload, timeout=20)
-            response.raise_for_status()
-            data = response.json()
+        for term_context in term_contexts:
+            today_items = self._fetch_week_schedule_items(term_context, today)
+            tomorrow_items = self._fetch_week_schedule_items(term_context, tomorrow)
+            merged = self._merge_daily_schedule_items(today_items, tomorrow_items, weekday_map)
+            if merged:
+                return merged
 
-            regular_items = self._parse_schedule_items(data.get("kbList") or [])
-            regular_matches = self._filter_schedule_by_dates(regular_items, target_dates)
-            if regular_matches:
-                return regular_matches
-            if regular_items and len(regular_items) > len(best_regular):
-                best_regular = regular_items
-
-            special_items = self._parse_special_schedule_items(data)
-            special_matches = self._filter_schedule_by_dates(special_items, target_dates)
-            if special_matches and not best_special:
-                best_special = special_matches
-            elif not best_special and special_items:
-                best_special = special_items[:10]
-
-        if best_special:
-            return best_special[:10]
-        if best_regular:
-            return best_regular[:10]
+        special_fallback = self._fetch_special_schedule_fallback()
+        if special_fallback:
+            return special_fallback[:10]
         return []
 
     def _parse_grade_page(self, html: str) -> list[dict]:
@@ -343,6 +333,41 @@ class STDUClient:
             )
         return payloads
 
+    def _build_schedule_term_contexts(self) -> list[dict[str, str | dict[str, tuple[date, date]] | date | None]]:
+        response = self.session.get(self.SCHEDULE_WEEK_PAGE_URL, timeout=20)
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, "html.parser")
+        xnm = self._selected_option_value(soup, "xnm")
+        selected_xqm = self._selected_option_value(soup, "xqm")
+        xqm_values = self._all_option_values(soup, "xqm")
+        ordered_xqm_values: list[str] = []
+        for value in [selected_xqm, *xqm_values]:
+            if value and value not in ordered_xqm_values:
+                ordered_xqm_values.append(value)
+
+        selected_week_ranges = self._extract_week_ranges(soup)
+        next_term_start = min((start for start, _ in selected_week_ranges.values()), default=None)
+
+        contexts: list[dict[str, str | dict[str, tuple[date, date]] | date | None]] = []
+        for xqm in ordered_xqm_values:
+            term_page = self.session.post(
+                self.SCHEDULE_WEEK_PAGE_URL,
+                data={"xnm": xnm, "xqm": xqm},
+                timeout=20,
+            )
+            term_page.raise_for_status()
+            term_soup = BeautifulSoup(term_page.text, "html.parser")
+            week_ranges = self._extract_week_ranges(term_soup)
+            contexts.append(
+                {
+                    "xnm": xnm,
+                    "xqm": xqm,
+                    "week_ranges": week_ranges,
+                    "next_term_start": next_term_start,
+                }
+            )
+        return contexts
+
     def _parse_schedule_items(self, items: list[dict]) -> list[dict]:
         weekday_map = {
             "1": "周一",
@@ -377,6 +402,75 @@ class STDUClient:
             if item["course_name"] and item["weekday"]:
                 results.append(item)
         return results
+
+    def _fetch_week_schedule_items(
+        self,
+        term_context: dict[str, str | dict[str, tuple[date, date]]],
+        target_date: date,
+    ) -> list[dict]:
+        week_ranges = term_context.get("week_ranges") or {}
+        next_term_start = term_context.get("next_term_start")
+        week_no = self._find_week_number(target_date, week_ranges, next_term_start)
+        if week_no is None:
+            return []
+        payload = {
+            "xnm": str(term_context["xnm"]),
+            "xqm": str(term_context["xqm"]),
+            "zs": str(week_no),
+            "kzlx": "ck",
+            "xsdm": "",
+            "kclbdm": "",
+            "kclxdm": "",
+        }
+        response = self.session.post(self.SCHEDULE_WEEK_QUERY_URL, data=payload, timeout=20)
+        response.raise_for_status()
+        data = response.json()
+        items = self._parse_schedule_items(data.get("kbList") or [])
+        weekday_number = target_date.weekday() + 1
+        return [item for item in items if str(item.get("raw", {}).get("xqj") or "") == str(weekday_number)]
+
+    def _fetch_special_schedule_fallback(self) -> list[dict]:
+        payloads = self._build_schedule_query_payloads()
+        best_special: list[dict] = []
+        for payload in payloads:
+            response = self.session.post(self.SCHEDULE_QUERY_URL, data=payload, timeout=20)
+            response.raise_for_status()
+            data = response.json()
+            special_items = self._parse_special_schedule_items(data)
+            if special_items and not best_special:
+                best_special = special_items
+        return best_special
+
+    @staticmethod
+    def _merge_daily_schedule_items(
+        today_items: list[dict],
+        tomorrow_items: list[dict],
+        weekday_map: dict[int, str],
+    ) -> list[dict]:
+        merged: list[dict] = []
+        seen: set[tuple[str, str, str, str]] = set()
+        for items in (today_items, tomorrow_items):
+            for item in items:
+                weekday_number = int(str(item.get("raw", {}).get("xqj") or 0) or 0)
+                item["day_label"] = weekday_map.get(weekday_number, "")
+                key = (
+                    item.get("day_label", ""),
+                    item.get("section", ""),
+                    item.get("course_name", ""),
+                    item.get("location", ""),
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                merged.append(item)
+        return sorted(
+            merged,
+            key=lambda item: (
+                item.get("day_label", ""),
+                item.get("section", ""),
+                item.get("course_name", ""),
+            ),
+        )
 
     def _parse_special_schedule_items(self, payload: dict) -> list[dict]:
         results: list[dict] = []
@@ -449,6 +543,58 @@ class STDUClient:
                 item.get("course_name", ""),
             ),
         )
+
+    @staticmethod
+    def _extract_week_ranges(soup: BeautifulSoup) -> dict[str, tuple[date, date]]:
+        select = soup.find(id="zs")
+        if not select:
+            return {}
+        ranges: dict[str, tuple[date, date]] = {}
+        pattern = re.compile(r"(\d{4}-\d{2}-\d{2})至(\d{4}-\d{2}-\d{2})")
+        for option in select.find_all("option"):
+            value = option.get("value", "").strip()
+            text = option.get_text(" ", strip=True)
+            match = pattern.search(text)
+            if not value or not match:
+                continue
+            start = date.fromisoformat(match.group(1))
+            end = date.fromisoformat(match.group(2))
+            ranges[value] = (start, end)
+        return ranges
+
+    @staticmethod
+    def _find_week_number(
+        target_date: date,
+        week_ranges: dict[str, tuple[date, date]],
+        next_term_start: date | None = None,
+    ) -> str | None:
+        for week_no, (start, end) in week_ranges.items():
+            if start <= target_date <= end:
+                return week_no
+        if next_term_start is not None and target_date < next_term_start:
+            weeks_before = (next_term_start - target_date).days // 7
+            estimated_week = 16 - weeks_before
+            if estimated_week < 1:
+                return None
+            return str(estimated_week)
+        return None
+
+    @staticmethod
+    def _prioritize_term_contexts(
+        term_contexts: list[dict[str, str | dict[str, tuple[date, date]] | date | None]],
+        today: date,
+    ) -> list[dict[str, str | dict[str, tuple[date, date]] | date | None]]:
+        future_summer_start = None
+        for context in term_contexts:
+            if str(context.get("xqm")) == "16":
+                future_summer_start = context.get("next_term_start")
+                break
+
+        if future_summer_start is None or not isinstance(future_summer_start, date) or today >= future_summer_start:
+            return term_contexts
+
+        priority = {"12": 0, "3": 1, "16": 2}
+        return sorted(term_contexts, key=lambda context: priority.get(str(context.get("xqm")), 9))
 
     @staticmethod
     def _pick(payload: dict, keys: list[str]) -> str:
